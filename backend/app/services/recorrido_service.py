@@ -337,6 +337,40 @@ def _normalizar_telemetria(path: Path, n: int) -> tuple[int, float | None, float
     return len(validas), dur, dist
 
 
+def mp4_valido(src: Path, mp4: Path) -> bool:
+    """Un MP4 sin pista de video pesa ~260 bytes: no basta con que el archivo exista."""
+    if not mp4.exists():
+        return False
+    return mp4.stat().st_size >= min(10_000, max(1, src.stat().st_size // 100))
+
+
+def h264_a_mp4(src: Path, dst: Path, timeout: int = 1800) -> None:
+    """H.264 crudo del dron → MP4 que SÍ se reproduce.
+
+    El Mavic Air manda el video con refresco intra (todas las tramas son P, sin keyframes IDR).
+    Con `-c copy` ffmpeg falla en silencio y deja un MP4 de ~260 bytes sin pista de video, así
+    que se recodifica aceptando las primeras tramas incompletas (grises ~0,7 s hasta que el
+    refresco termina). No se descarta ninguna trama, para no desfasar el video de la telemetría.
+    """
+    ff = ffmpeg_path()
+    if not ff:
+        raise RuntimeError("ffmpeg no disponible: instala requirements.txt (imageio-ffmpeg) o ffmpeg")
+    if not src.exists() or src.stat().st_size == 0:
+        raise RuntimeError("El video está vacío (0 bytes): el teléfono no llegó a enviar imagen.")
+    tmp = dst.with_name(dst.stem + ".tmp.mp4")
+    cmd = [ff, "-y", "-loglevel", "error",
+           "-flags", "+output_corrupt", "-fflags", "+genpts",
+           "-framerate", str(VIDEO_FPS), "-f", "h264", "-i", str(src),
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+           "-an", "-movflags", "+faststart", str(tmp)]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0 or not tmp.exists() or not mp4_valido(src, tmp):
+        if tmp.exists():
+            tmp.unlink()
+        raise RuntimeError("ffmpeg no pudo convertir el video: " + (r.stderr or "")[-300:])
+    tmp.replace(dst)
+
+
 def _procesar_tramo(rid: str, n: int) -> None:
     d = _tramo_dir(rid, n)
     error = None
@@ -350,16 +384,7 @@ def _procesar_tramo(rid: str, n: int) -> None:
         if not (d / "meta.json").exists():
             aviso = (aviso + " " if aviso else "") + "Sin meta.json: se sincroniza con la 1ª muestra de telemetría."
 
-        ff = ffmpeg_path()
-        if not ff:
-            raise RuntimeError("ffmpeg no disponible: instala requirements.txt (imageio-ffmpeg) o ffmpeg")
-        r = subprocess.run(
-            [ff, "-y", "-loglevel", "error", "-framerate", str(VIDEO_FPS), "-f", "h264",
-             "-i", str(d / "video.h264"), "-c", "copy", str(d / "video.mp4")],
-            capture_output=True, text=True, timeout=900,
-        )
-        if r.returncode != 0 or not (d / "video.mp4").exists():
-            raise RuntimeError("ffmpeg no pudo convertir el video: " + (r.stderr or "")[-300:])
+        h264_a_mp4(d / "video.h264", d / "video.mp4")
     except Exception as e:  # noqa: BLE001 - se informa en el panel
         error = str(e)
 

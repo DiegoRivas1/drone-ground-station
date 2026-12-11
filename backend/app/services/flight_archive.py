@@ -21,7 +21,7 @@ from fastapi import HTTPException
 from app.config import FLIGHTS_DIR, VIDEO_FPS
 from app.database.db import connect
 from app.services import telemetry_service, video_service
-from app.services.recorrido_service import ffmpeg_path
+from app.services.recorrido_service import ffmpeg_path, mp4_valido
 
 log = logging.getLogger("flight_archive")
 
@@ -41,28 +41,9 @@ def flight_dir(flight_id: str) -> Path:
 
 
 def convert_to_mp4(src: Path, dst: Path) -> None:
-    """H.264 crudo → MP4. Primero sin recodificar (rápido); si falla, recodifica."""
-    ff = ffmpeg_path()
-    if not ff:
-        raise RuntimeError("ffmpeg no disponible (instala requirements.txt: imageio-ffmpeg)")
-    tmp = dst.with_suffix(".tmp.mp4")
-    base = [ff, "-y", "-loglevel", "error", "-fflags", "+genpts",
-            "-r", str(VIDEO_FPS), "-f", "h264", "-i", str(src)]
-    attempts = [
-        ["-c:v", "copy"],
-        ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p"],
-    ]
-    last_err = ""
-    for codec in attempts:
-        r = subprocess.run(base + codec + ["-an", "-movflags", "+faststart", str(tmp)],
-                           capture_output=True, text=True, timeout=1800)
-        if r.returncode == 0 and tmp.exists() and tmp.stat().st_size > 0:
-            tmp.replace(dst)
-            return
-        last_err = (r.stderr or "")[-400:]
-    if tmp.exists():
-        tmp.unlink()
-    raise RuntimeError(f"ffmpeg no pudo convertir {src.name}: {last_err}")
+    """H.264 crudo → MP4 (ver recorrido_service.h264_a_mp4: el video del dron no trae keyframes)."""
+    from app.services.recorrido_service import h264_a_mp4
+    h264_a_mp4(src, dst)
 
 
 def _videos_of(flight_id: str) -> list[dict]:
@@ -90,7 +71,7 @@ def archive_flight(flight_id: str) -> dict:
             if not src.exists() or src.stat().st_size == 0:
                 continue
             dst = d / ("video.mp4" if i == 1 else f"video_{i}.mp4")
-            if dst.exists() and dst.stat().st_mtime >= src.stat().st_mtime:
+            if mp4_valido(src, dst) and dst.stat().st_mtime >= src.stat().st_mtime:
                 mp4s.append(dst.name)
                 continue
             try:
